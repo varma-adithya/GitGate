@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "git-security-gate"
+version = "0.1.0"
+description = "A configurable security policy gate for Git pushes"
+requires-python = ">=3.10"
+
+[project.scripts]
+git-security-gate = "git_security_gate.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

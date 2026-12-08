@@ -1,0 +1,6 @@
+{
+  "exclude": [".git/**", ".venv/**", "venv/**", "node_modules/**", "dist/**", "build/**", "coverage/**", "*.min.js", "*.map"],
+  "rules": {},
+  "custom_rules": [],
+  "max_file_bytes": 1000000
+}
