@@ -1,198 +1,222 @@
-"""Git tree loading, policy configuration, and independent checkers."""
-
+"""Shared contracts, committed snapshots, and scanner orchestration."""
 from __future__ import annotations
 
-import ast
 import fnmatch
 import json
-import re
 import subprocess
-from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import Iterable, Protocol
+import tempfile
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import asdict, dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import Callable, Iterable
 
 
 class GateError(Exception):
-    """A configuration or Git error that should stop the gate."""
+    """The gate could not complete its checks."""
 
 
 @dataclass(frozen=True)
 class Finding:
+    scanner: str
     rule_id: str
     severity: str
     path: str
     line: int
     message: str
+    commit: str = ""
+    title: str = ""
+    recommendation: str = ""
+    end_line: int = 0
+    column: int = 0
+    end_column: int = 0
+    context: list[dict] = field(default_factory=list)
+    package: str = ""
+    installed_version: str = ""
+    fixed_version: str = ""
+    ecosystem: str = ""
+    cvss_score: float | None = None
+    cvss_source: str = ""
+    reference: str = ""
+    context_note: str = ""
 
     def as_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        if self.scanner == "trivy":
+            data["context"] = []
+            data["context_note"] = ""
+        return data
 
 
-class Checker(Protocol):
-    """Extension point for later analysis, including optional AI checks."""
+@dataclass
+class ScanResult:
+    revision: str
+    findings: list[Finding] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    dependencies: dict = field(default_factory=dict)
 
-    def __call__(self, path: str, content: str, policy: dict) -> Iterable[Finding]: ...
+    @property
+    def exit_code(self) -> int:
+        return 2 if self.errors else int(bool(self.findings))
 
-
-DEFAULT_EXCLUDES = [
-    ".git/**", ".venv/**", "venv/**", "node_modules/**",
-    "dist/**", "build/**", "coverage/**", "*.min.js", "*.map",
-]
-
-BUILTIN_RULES = {
-    "SEC001": "Private key material",
-    "SEC002": "Known access token format",
-    "SEC003": "Hardcoded credential",
-    "SEC004": "Dynamic Python code execution",
-    "SEC005": "Python subprocess with shell=True",
-    "SEC006": "Python TLS verification disabled",
-    "SEC007": "Unsafe Python YAML load",
-}
-
-TOKEN_RE = re.compile(
-    r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh(?:p|o|u|s|r)_[A-Za-z0-9]{36,}\b|"
-    r"\bgithub_pat_[A-Za-z0-9_]{22,}\b|\bglpat-[A-Za-z0-9_-]{20,}\b"
-)
-PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----")
-CREDENTIAL_RE = re.compile(
-    r"(?i)\b(?:password|passwd|api[_-]?key|secret|access[_-]?token)\b\s*[:=]\s*"
-    r"[\"']([^\"']{8,})[\"']"
-)
-PLACEHOLDER_RE = re.compile(r"(?i)^(?:example|sample|placeholder|changeme|your[_ -]|<|\$\{|\{\{|x{8,}|\*{8,})")
+    def as_dict(self) -> dict:
+        return {"revision": self.revision, "status": "error" if self.errors else "fail" if self.findings else "pass",
+                "findings": [f.as_dict() for f in self.findings], "skipped": self.skipped, "errors": self.errors,
+                "dependencies": self.dependencies}
 
 
-def git(repo: Path, *args: str, input_bytes: bytes | None = None) -> bytes:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args], input=input_bytes,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
-    )
+Checker = Callable[[Path, dict], Iterable[Finding]]
+DEFAULT_EXCLUDES = [".git/**", ".venv/**", "venv/**", "node_modules/**", "dist/**", "build/**", "coverage/**", "*.min.js", "*.map"]
+DEFAULT_POLICY = {"exclude": DEFAULT_EXCLUDES, "semgrep_configs": ["p/ci"], "max_file_bytes": 1_000_000, "timeout_seconds": 300}
+
+
+def git(repo: Path, *args: str) -> bytes:
+    try:
+        proc = subprocess.run(["git", "-C", str(repo), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GateError("Git is unavailable or timed out") from exc
     if proc.returncode:
-        raise GateError(proc.stderr.decode("utf-8", "replace").strip() or "Git command failed")
+        raise GateError("Git could not read the repository or revision")
     return proc.stdout
 
 
+def resolve_revision(repo: Path, revision: str) -> str:
+    return git(repo, "rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}").decode().strip()
+
+
 def load_policy(repo: Path, config_path: Path | None = None) -> dict:
-    path = config_path or repo / ".security-gate.json"
+    path = config_path if config_path is not None else repo / ".security-gate.json"
     if not path.exists():
-        return {"exclude": DEFAULT_EXCLUDES, "rules": {}, "custom_rules": [], "max_file_bytes": 1_000_000}
+        if config_path is not None:
+            raise GateError("Explicit policy file does not exist")
+        return {**DEFAULT_POLICY}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise GateError(f"Invalid policy file {path}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise GateError("Policy must be a JSON object")
-    excludes = data.get("exclude", DEFAULT_EXCLUDES)
-    rules = data.get("rules", {})
-    customs = data.get("custom_rules", [])
-    max_bytes = data.get("max_file_bytes", 1_000_000)
-    if not isinstance(excludes, list) or not all(isinstance(x, str) for x in excludes):
-        raise GateError("exclude must be a list of path globs")
-    if not isinstance(rules, dict) or any(k not in BUILTIN_RULES or not isinstance(v, bool) for k, v in rules.items()):
-        raise GateError("rules must map known rule IDs to booleans")
-    if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes < 1:
-        raise GateError("max_file_bytes must be a positive integer")
-    if not isinstance(customs, list):
-        raise GateError("custom_rules must be a list")
-    seen = set(BUILTIN_RULES)
-    for item in customs:
-        if not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in ("id", "message", "pattern")):
-            raise GateError("Each custom rule needs string id, message, and pattern")
-        if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,31}", item["id"]) or item["id"] in seen:
-            raise GateError(f"Invalid or duplicate custom rule ID: {item['id']}")
-        seen.add(item["id"])
-        try:
-            re.compile(item["pattern"])
-        except re.error as exc:
-            raise GateError(f"Invalid pattern for {item['id']}: {exc}") from exc
-        if "paths" in item and (not isinstance(item["paths"], list) or not all(isinstance(p, str) for p in item["paths"])):
-            raise GateError(f"paths for {item['id']} must be a list of globs")
-    return {"exclude": excludes, "rules": rules, "custom_rules": customs, "max_file_bytes": max_bytes}
+        raise GateError("Policy file is not valid UTF-8 JSON") from exc
+    if not isinstance(data, dict) or set(data) - set(DEFAULT_POLICY):
+        raise GateError("Unknown policy keys; migrate prototype rules/custom_rules to Semgrep configuration")
+    result = {**DEFAULT_POLICY, **data}
+    for key in ("exclude", "semgrep_configs"):
+        if not isinstance(result[key], list) or not all(isinstance(x, str) and x for x in result[key]):
+            raise GateError(f"{key} must be a list of nonempty strings")
+    if not result["semgrep_configs"]:
+        raise GateError("At least one Semgrep configuration is required")
+    for key in ("max_file_bytes", "timeout_seconds"):
+        if type(result[key]) is not int or result[key] < 1:
+            raise GateError(f"{key} must be a positive integer")
+    return result
 
 
-def _name(node: ast.AST) -> str:
-    if isinstance(node, ast.Name):
-        return node.id
-    if isinstance(node, ast.Attribute):
-        parent = _name(node.value)
-        return f"{parent}.{node.attr}" if parent else node.attr
-    return ""
-
-
-def _python_findings(path: str, content: str, enabled: dict[str, bool]) -> Iterable[Finding]:
-    try:
-        tree = ast.parse(content, filename=path)
-    except SyntaxError:
-        return
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        name = _name(node.func)
-        line = node.lineno
-        if name in {"eval", "exec"} and enabled.get("SEC004", True):
-            yield Finding("SEC004", "error", path, line, f"Dynamic execution with {name}()")
-        if name in {"subprocess.run", "subprocess.call", "subprocess.Popen", "subprocess.check_call", "subprocess.check_output"}:
-            if enabled.get("SEC005", True) and any(k.arg == "shell" and isinstance(k.value, ast.Constant) and k.value.value is True for k in node.keywords):
-                yield Finding("SEC005", "error", path, line, "Subprocess uses shell=True")
-        if name.startswith(("requests.", "httpx.")) or name in {"urlopen", "urllib.request.urlopen"}:
-            if enabled.get("SEC006", True) and any(k.arg == "verify" and isinstance(k.value, ast.Constant) and k.value.value is False for k in node.keywords):
-                yield Finding("SEC006", "error", path, line, "TLS certificate verification is disabled")
-        if name == "yaml.load" and enabled.get("SEC007", True):
-            if not any(k.arg == "Loader" for k in node.keywords) and len(node.args) < 2:
-                yield Finding("SEC007", "error", path, line, "yaml.load() has no explicit safe loader")
-
-
-def scan_text(path: str, content: str, policy: dict) -> list[Finding]:
-    findings: list[Finding] = []
-    enabled = policy["rules"]
-    for line_no, line in enumerate(content.splitlines(), 1):
-        if enabled.get("SEC001", True) and PRIVATE_KEY_RE.search(line):
-            findings.append(Finding("SEC001", "error", path, line_no, "Private key header found"))
-        if enabled.get("SEC002", True) and TOKEN_RE.search(line):
-            findings.append(Finding("SEC002", "error", path, line_no, "Known access token format found"))
-        credential = CREDENTIAL_RE.search(line)
-        if enabled.get("SEC003", True) and credential and not PLACEHOLDER_RE.search(credential.group(1)):
-            findings.append(Finding("SEC003", "error", path, line_no, "Hardcoded credential found"))
-        for rule in policy["custom_rules"]:
-            if "paths" in rule and not any(fnmatch.fnmatch(path, glob) for glob in rule["paths"]):
-                continue
-            if re.search(rule["pattern"], line):
-                findings.append(Finding(rule["id"], "error", path, line_no, rule["message"]))
-    if path.endswith(".py"):
-        findings.extend(_python_findings(path, content, enabled))
-    return findings
-
-
-def scan_revision(repo: Path, revision: str, policy: dict, extra_checkers: Iterable[Checker] = ()) -> tuple[list[Finding], list[str]]:
-    """Scan the complete committed tree, never uncommitted working files."""
-    extra_checkers = tuple(extra_checkers)
-    git(repo, "rev-parse", "--verify", f"{revision}^{{commit}}")
-    entries = git(repo, "ls-tree", "-rz", "--full-tree", revision).split(b"\0")
-    findings: list[Finding] = []
-    skipped: list[str] = []
-    for entry in entries:
+def materialize(repo: Path, sha: str, target: Path) -> None:
+    """Export regular Git blobs without following symlinks or unpacking archives."""
+    for entry in git(repo, "ls-tree", "-rz", "--full-tree", sha).split(b"\0"):
         if not entry:
             continue
-        metadata, raw_path = entry.split(b"\t", 1)
-        mode, kind, object_id = metadata.split(b" ")
+        metadata, raw = entry.split(b"\t", 1)
+        mode, kind, oid = metadata.split()
+        if kind == b"commit":
+            raise GateError("Submodules require a separate gate run; cannot claim a complete scan")
         if kind != b"blob" or mode == b"120000":
             continue
-        path = raw_path.decode("utf-8", "surrogateescape")
-        if any(fnmatch.fnmatch(path, glob) for glob in policy["exclude"]):
-            continue
-        size = int(git(repo, "cat-file", "-s", object_id.decode()).strip())
-        if size > policy["max_file_bytes"]:
-            skipped.append(f"{path}: exceeds max_file_bytes")
-            continue
-        data = git(repo, "cat-file", "blob", object_id.decode())
-        if b"\0" in data:
-            skipped.append(f"{path}: binary file")
-            continue
+        path = raw.decode("utf-8", "strict")
+        parts = PurePosixPath(path).parts
+        if not parts or any(p in {".", ".."} or p.lower() == ".git" or ":" in p or "\\" in p for p in parts):
+            raise GateError("Unsupported Git path in committed tree")
+        dest = target.joinpath(*parts)
+        if not dest.resolve().is_relative_to(target.resolve()):
+            raise GateError("Git path escapes the scan directory")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(git(repo, "cat-file", "blob", oid.decode()))
+
+
+def scan_revision(repo: Path, revision: str, config_path: Path | None = None,
+                  gitleaks: str = "gitleaks", semgrep: str = "semgrep",
+                  extra_checkers: Iterable[Checker] = (), trivy: str = "trivy",
+                  progress: Callable[[str, str], None] | None = None) -> ScanResult:
+    from .scanners import scan_gitleaks, scan_semgrep
+    from .reporting import attach_context
+    from .dependencies import scan_dependencies
+
+    def emit(stage, status):
+        if progress is not None:
+            try:
+                progress(stage, status)
+            except Exception:
+                pass  # A display failure must never bypass or cancel security checks.
+
+    emit("prepare", "running")
+    try:
+        sha = resolve_revision(repo, revision)
+    except GateError:
+        emit("prepare", "error")
+        raise
+    result = ScanResult(sha)
+    if git(repo, "rev-parse", "--is-shallow-repository").strip() == b"true":
+        result.errors.append("History is shallow; fetch complete history before scanning")
+        emit("prepare", "error")
+        return result
+    with tempfile.TemporaryDirectory(prefix="security-gate-") as temp:
+        root = Path(temp)
+        snapshot = root / "snapshot"
+        snapshot.mkdir()
         try:
-            content = data.decode("utf-8")
-        except UnicodeDecodeError:
-            skipped.append(f"{path}: not UTF-8")
-            continue
-        findings.extend(scan_text(path, content, policy))
+            materialize(repo, sha, snapshot)
+            policy = load_policy(snapshot, config_path)
+            for path in snapshot.rglob("*"):
+                if path.is_file() and not any(fnmatch.fnmatch(path.relative_to(snapshot).as_posix(), p) for p in policy["exclude"]):
+                    if path.stat().st_size > policy["max_file_bytes"]:
+                        result.errors.append(f"File exceeds max_file_bytes: {path.relative_to(snapshot).as_posix()}")
+        except (GateError, OSError, UnicodeError) as exc:
+            result.errors.append(str(exc) if isinstance(exc, GateError) else "Could not export the committed snapshot")
+            emit("prepare", "error")
+            return result
+        emit("prepare", "error" if result.errors else "done")
+        workdirs = {name: root / name for name in ("gitleaks", "semgrep", "trivy")}
+        for directory in workdirs.values():
+            directory.mkdir()
+        # Workers only read the committed snapshot and have separate report/config
+        # directories. Only this thread modifies the combined result.
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="security-gate") as pool:
+            for name in workdirs:
+                emit(name, "running")
+            futures = {
+                "gitleaks": pool.submit(scan_gitleaks, repo, sha, snapshot, workdirs["gitleaks"], policy, gitleaks),
+                "semgrep": pool.submit(scan_semgrep, snapshot, workdirs["semgrep"], policy, semgrep),
+                "trivy": pool.submit(scan_dependencies, snapshot, workdirs["trivy"], policy, trivy),
+            }
+            if progress is not None:
+                pending = set(futures.values())
+                while pending:
+                    completed, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                    for name, future in futures.items():
+                        if future in completed:
+                            emit(name, "error" if future.exception() is not None else "done")
+                    emit("scan", "tick")
+            # Every scanner is submitted before waiting. Aggregate in a fixed order
+            # so thread scheduling cannot reorder errors or change report output.
+            for name, future in futures.items():
+                try:
+                    findings, details = future.result()
+                    result.findings.extend(findings)
+                    if name == "trivy":
+                        result.dependencies = details
+                    else:
+                        result.skipped.extend(f"{name}: {s}" for s in details)
+                except Exception as exc:
+                    detail = str(exc) if isinstance(exc, GateError) else "Scanner failed unexpectedly"
+                    result.errors.append(f"{name}: {detail}")
+                    if name == "trivy":
+                        result.dependencies = {"status": "error", "packages_scanned": 0, "manifests": [], "packages": [], "warnings": [], "severity_counts": {}}
+        # The executor joins all workers before extensions, redaction, and cleanup.
+        emit("report", "running")
         for checker in extra_checkers:
-            findings.extend(checker(path, content, policy))
-    return sorted(findings, key=lambda f: (f.path, f.line, f.rule_id)), skipped
+            try:
+                result.findings.extend(checker(snapshot, policy))
+            except Exception:
+                result.errors.append("Extension checker failed")
+        result.findings = attach_context(result.findings, snapshot, sha,
+                                         allow_context=not any(e.startswith("gitleaks:") for e in result.errors), repo=repo)
+    result.findings.sort(key=lambda f: (f.path, f.line, f.scanner, f.rule_id, f.commit))
+    emit("report", "done")
+    return result

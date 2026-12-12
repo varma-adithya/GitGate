@@ -1,0 +1,49 @@
+name: Git security gate
+description: Scan a committed Git revision with Semgrep, Gitleaks, and Trivy.
+inputs:
+  repo:
+    description: Path to the checked-out repository to scan.
+    required: false
+    default: ${{ github.workspace }}
+  revision:
+    description: Committed revision to scan.
+    required: false
+    default: HEAD
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.12'
+    - name: Install isolated security scanners
+      id: install
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      env:
+        GATE_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        if [[ "$RUNNER_OS" != "Linux" ]]; then
+          echo 'This action requires a Linux runner.' >&2
+          exit 2
+        fi
+        gate_dir="$(mktemp -d "$RUNNER_TEMP/git-security-gate.XXXXXX")"
+        python -I -m venv "$gate_dir/venv"
+        "$gate_dir/venv/bin/python" -I -m pip --isolated install --disable-pip-version-check "$GATE_ACTION_PATH" 'semgrep==1.188.0'
+        "$gate_dir/venv/bin/python" -I "$GATE_ACTION_PATH/scripts/install_gitleaks.py" --destination "$gate_dir/bin"
+        "$gate_dir/venv/bin/python" -I "$GATE_ACTION_PATH/scripts/install_trivy.py" --destination "$gate_dir/bin"
+        echo "$gate_dir/venv/bin" >> "$GITHUB_PATH"
+        echo "$gate_dir/bin" >> "$GITHUB_PATH"
+        echo "python=$gate_dir/venv/bin/python" >> "$GITHUB_OUTPUT"
+        echo "TRIVY_BIN=$gate_dir/bin/trivy" >> "$GITHUB_ENV"
+    - name: Check committed revision
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      env:
+        GATE_PYTHON: ${{ steps.install.outputs.python }}
+        GATE_REPO: ${{ inputs.repo }}
+        GATE_REVISION: ${{ inputs.revision }}
+        SEMGREP_SEND_METRICS: 'off'
+      run: |
+        set -euo pipefail
+        "$GATE_PYTHON" -I -m git_security_gate check --repo "$GATE_REPO" --revision "$GATE_REVISION" --format json

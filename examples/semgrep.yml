@@ -1,0 +1,6 @@
+rules:
+  - id: demo-python-eval
+    languages: [python]
+    severity: ERROR
+    message: Review dynamic evaluation of Python code.
+    pattern: eval(...)

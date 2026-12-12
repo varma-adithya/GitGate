@@ -1,0 +1,5 @@
+{
+  "semgrep_configs": ["semgrep.yml"],
+  "max_file_bytes": 1000000,
+  "timeout_seconds": 300
+}
