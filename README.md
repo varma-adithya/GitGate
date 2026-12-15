@@ -1,6 +1,6 @@
 # Git Security Gate
 
-A Python coordinator for **Gitleaks 8.30.1**, **Semgrep 1.188.0**, and **Trivy 0.77.0**. Gitleaks checks the full Git history reachable from the selected commit; Semgrep checks that commit's exported file snapshot; Trivy checks supported dependency manifests and lockfiles in that snapshot for known vulnerabilities. Uncommitted edits do not change the default policy or scanned code. These scanners replace the prototype's handwritten security rules.
+A Python coordinator for **Gitleaks**, **Semgrep**, and **Trivy**. Gitleaks checks the full Git history reachable from the selected commit; Semgrep checks that commit's exported file snapshot; Trivy checks supported dependency manifests and lockfiles in that snapshot for known vulnerabilities. Uncommitted edits do not change the default policy or scanned code. These scanners replace the prototype's handwritten security rules.
 
 The three scanners run concurrently through a thread pool capped at three workers per revision. They share a read-only committed snapshot and have separate temporary report/configuration directories. All results are collected before reporting or cleanup; any scanner error still blocks the gate, and successful findings from the other scanners are preserved. Report ordering remains deterministic. Additional extension checkers and multiple pushed revisions remain sequential to bound resource use. Scan time is generally governed by the slowest scanner plus snapshot/report overhead; CPU contention, rule downloads, and database updates can affect actual performance.
 
