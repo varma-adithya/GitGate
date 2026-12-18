@@ -39,6 +39,38 @@ def _canonical(value: str) -> str:
     return re.sub(r"[-_.]+", "-", value).lower()
 
 
+def _pyproject_scope(path: Path) -> tuple[bool, bool] | None:
+    """Recognize explicit static projects; unknown declarations retain a gap."""
+    try:
+        import tomllib
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        project = data.get("project")
+        if not isinstance(project, dict):
+            return None
+        for key in ("dependencies", "dynamic"):
+            value = project.get(key, [])
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                return None
+        optional = project.get("optional-dependencies", {})
+        if not isinstance(optional, dict) or any(
+                not isinstance(value, list) or not all(isinstance(item, str) for item in value)
+                for value in optional.values()):
+            return None
+        build_requirements = data.get("build-system", {}).get("requires", [])
+        if not isinstance(build_requirements, list) or not all(isinstance(item, str) for item in build_requirements):
+            return None
+        if any(key in project.get("dynamic", []) for key in ("dependencies", "optional-dependencies")):
+            return None
+        # Alternate dependency declarations need their own resolution support.
+        if data.get("dependency-groups") or any(key in data.get("tool", {}) for key in ("poetry", "pdm")):
+            return None
+        runtime = bool(project.get("dependencies") or project.get("optional-dependencies"))
+        build = bool(build_requirements)
+        return runtime, build
+    except (ImportError, OSError, UnicodeError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def _requirements(path: Path) -> tuple[list[tuple[int, str, str]], bool]:
     pins = []
     partial = False
@@ -79,6 +111,8 @@ def scan_dependencies(snapshot: Path, temp: Path, policy: dict, executable: str)
     declarations = []
     requirements: dict[str, list[tuple[int, str, str]]] = {}
     warnings = []
+    notes = []
+    build_only = set()
     for path in sorted(snapshot.rglob("*")):
         if not path.is_file():
             continue
@@ -97,9 +131,15 @@ def scan_dependencies(snapshot: Path, temp: Path, policy: dict, executable: str)
                     warnings.append(f"{relative}: some requirements are not exact version pins")
                 warnings.append(f"{relative}: indirect dependencies are checked only if explicitly recorded; use a resolved lockfile or frozen environment")
         elif path.name in DECLARATIONS:
+            scope = _pyproject_scope(path) if path.name == "pyproject.toml" else None
+            if scope is not None and not scope[0]:
+                notes.append(f"{relative}: no runtime or optional dependencies declared")
+                if not scope[1]:
+                    continue
+                build_only.add(relative)
             declarations.append(relative)
     coverage = {"status": "not-applicable", "manifests": manifests, "packages_scanned": 0,
-                "severity_counts": {s: 0 for s in SEVERITIES}, "packages": [], "warnings": []}
+                "severity_counts": {s: 0 for s in SEVERITIES}, "packages": [], "warnings": [], "notes": notes}
     if not manifests and not declarations:
         return [], coverage
     check_version(executable, "trivy", TRIVY_VERSION, temp)
@@ -183,6 +223,9 @@ def scan_dependencies(snapshot: Path, temp: Path, policy: dict, executable: str)
             if manifest not in scanned:
                 warnings.append(f"{manifest}: scanner did not return an analyzed package result")
         for declaration in declarations:
+            if declaration in build_only:
+                warnings.append(f"{declaration}: build-system requirements are declared but their resolved package versions are not assessed")
+                continue
             if not any(Path(path).parent == Path(declaration).parent for path in scanned):
                 warnings.append(f"{declaration}: add a supported resolved lockfile for package version coverage")
         coverage.update(status="partial" if warnings else "complete", packages_scanned=len(inventory),

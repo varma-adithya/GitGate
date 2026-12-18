@@ -70,8 +70,12 @@ def _report(results: list[ScanResult], output: str, color: str = "auto") -> int:
                 counts = coverage.get("severity_counts", {})
                 if any(counts.values()):
                     print("  Vulnerabilities: " + " | ".join(f"{severity.upper()}: {count}" for severity, count in counts.items()))
-                elif coverage["status"] in {"complete", "partial"}:
+                elif coverage.get("packages_scanned", 0) > 0 and coverage["status"] in {"complete", "partial"}:
                     print("  No known vulnerabilities found in the package versions checked.")
+                elif coverage["status"] in {"complete", "partial"}:
+                    print("  No package versions were assessed for known vulnerabilities.")
+                for note in coverage.get("notes", []):
+                    print(f"  Dependency note: {note}")
                 packages = coverage.get("packages", [])
                 for package in packages[:20]:
                     level = package["highest_severity"]

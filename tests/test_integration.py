@@ -12,6 +12,7 @@ from pathlib import Path
 
 from git_security_gate.cli import main
 from git_security_gate.core import scan_revision
+from git_security_gate.scanners import scan_semgrep
 from test_gate import RepositoryTest, run_git
 
 
@@ -60,6 +61,24 @@ class RealScannerTests(RepositoryTest):
         self.assertNotIn(token, repr(result))
         self.commit('.gitleaks.toml', '[extend]\nuseDefault = true\n\n[allowlist]\ndescription = "Synthetic test fixture only"\npaths = [\'\'\'^fixture\\.env$\'\'\']\n')
         self.assert_status(self.scan(), 0)
+
+    def test_snapshot_exclusions_do_not_depend_on_parent_repository(self):
+        # A user may put TEMP inside a checkout. Its parent Git root must not
+        # change the meaning of the exported snapshot's relative exclusions.
+        snapshot = self.repo / 'temporary-export'
+        (snapshot / 'rules').mkdir(parents=True)
+        (snapshot / 'rules.yml').write_text(
+            'rules:\n  - id: isolated-eval\n    languages: [python]\n'
+            '    severity: ERROR\n    message: Avoid eval\n    pattern: eval(...)\n',
+            encoding='utf-8')
+        (snapshot / 'rules/fixture.py').write_text('eval(fixture_value)\n', encoding='utf-8')
+        (snapshot / 'app.py').write_text('eval(user_value)\n', encoding='utf-8')
+        runtime = self.repo / 'scanner-runtime'
+        runtime.mkdir()
+        policy = {'semgrep_configs': ['rules.yml'], 'exclude': ['rules/fixture.py'],
+                  'max_file_bytes': 10000, 'timeout_seconds': 120}
+        findings, _ = scan_semgrep(snapshot, runtime, policy, self.semgrep)
+        self.assertEqual([(f.path, f.rule_id) for f in findings], [('app.py', 'isolated-eval')])
 
     def test_real_installed_pre_push_blocks_then_allows(self):
         remote = self.repo / 'remote.git'

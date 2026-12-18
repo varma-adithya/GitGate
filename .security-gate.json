@@ -1,6 +1,19 @@
 {
-  "exclude": [".git/**", ".venv/**", "venv/**", "node_modules/**", "dist/**", "build/**", "coverage/**", "*.min.js", "*.map"],
-  "semgrep_configs": ["p/ci"],
+  "exclude": [
+    ".git/**",
+    ".venv/**",
+    "venv/**",
+    "node_modules/**",
+    "dist/**",
+    "build/**",
+    "coverage/**",
+    "*.min.js",
+    "*.map",
+    "rules/semgrep-ci.json"
+  ],
+  "semgrep_configs": [
+    "rules/semgrep-ci.json"
+  ],
   "max_file_bytes": 1000000,
   "timeout_seconds": 300
 }

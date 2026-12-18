@@ -11,6 +11,20 @@ from git_security_gate.core import Finding, GateError, ScanResult, scan_revision
 
 
 class DependencyReportingTests(unittest.TestCase):
+    def test_zero_scanned_versions_never_claims_no_known_vulnerabilities(self):
+        for status in ('partial', 'complete', 'not-applicable'):
+            with self.subTest(status=status):
+                coverage = {'status': status, 'packages_scanned': 0, 'severity_counts': {},
+                            'notes': ['pyproject.toml: no runtime or optional dependencies declared']}
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    _report([ScanResult('a' * 40, dependencies=coverage)], 'text', 'never')
+                text = output.getvalue()
+                self.assertNotIn('No known vulnerabilities found', text)
+                self.assertIn('no runtime or optional dependencies declared', text)
+                if status != 'not-applicable':
+                    self.assertIn('No package versions were assessed', text)
+
     def test_severity_colors_and_package_metadata_without_invented_line(self):
         styles = {'critical': '1;97;41', 'high': '1;31', 'medium': '1;33',
                   'low': '1;36', 'unknown': '1;33'}

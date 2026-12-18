@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from git_security_gate.cli import main
 from git_security_gate.core import Finding, GateError, ScanResult, load_policy, scan_revision
@@ -119,7 +119,7 @@ class ScannerTests(unittest.TestCase):
         with patch.object(scanners.shutil, 'which', return_value=None), self.assertRaises(GateError):
             scanners.run(['missing'], self.root, 1)
         for error in (subprocess.TimeoutExpired('scanner', 1), OSError('private detail')):
-            with patch.object(scanners.shutil, 'which', return_value='scanner'), patch.object(scanners.subprocess, 'run', side_effect=error), self.assertRaises(GateError) as caught:
+            with patch.object(scanners.shutil, 'which', return_value='scanner'), patch.object(scanners, '_run_bounded', side_effect=error), self.assertRaises(GateError) as caught:
                 scanners.run(['scanner'], self.root, 1)
             self.assertNotIn('private detail', str(caught.exception))
 
@@ -127,6 +127,48 @@ class ScannerTests(unittest.TestCase):
         for version in (b'1.188.01', b'1.187.0', b'invalid'):
             with patch.object(scanners, 'run', return_value=subprocess.CompletedProcess([], 0, version, b'')), self.assertRaises(GateError):
                 scanners.check_version('semgrep', 'semgrep', '1.188.0', self.root)
+
+    def test_semgrep_timeout_advice_is_sanitized_and_config_specific(self):
+        for local in (False, True):
+            if local:
+                (self.snapshot / 'rules.yml').write_text('rules: []', encoding='utf-8')
+            error = GateError('Scanner timed out')
+            error.__cause__ = subprocess.TimeoutExpired('private-command', 5, output=b'private-source')
+            with patch.object(scanners, 'check_version'), patch.object(scanners, 'run', side_effect=error):
+                with self.assertRaises(GateError) as caught:
+                    scanners.scan_semgrep(self.snapshot, self.root, self.policy, 'semgrep')
+            message = str(caught.exception)
+            self.assertIn('timeout_seconds (5s)', message)
+            self.assertIn('push remains blocked', message)
+            self.assertNotIn('private', message)
+            self.assertIn('local rule performance' if local else 'registry/network access', message)
+
+    def test_semgrep_preserves_non_timeout_failure(self):
+        error = GateError('Scanner executable not found')
+        with patch.object(scanners, 'check_version'), patch.object(scanners, 'run', side_effect=error):
+            with self.assertRaises(GateError) as caught:
+                scanners.scan_semgrep(self.snapshot, self.root, self.policy, 'semgrep')
+        self.assertIs(caught.exception, error)
+
+    def test_semgrep_anchors_project_to_exported_snapshot(self):
+        with patch.object(scanners, 'check_version'), patch.object(scanners, 'run',
+                return_value=subprocess.CompletedProcess([], 0, b'{"results": [], "errors": []}', b'')) as execute:
+            scanners.scan_semgrep(self.snapshot, self.root, self.policy, 'semgrep')
+        command = execute.call_args.args[0]
+        self.assertEqual(command[command.index('--project-root') + 1], str(self.snapshot))
+
+    def test_windows_timeout_kills_exact_child_tree_and_bounds_pipe_drain(self):
+        process = MagicMock(pid=12345)
+        process.communicate.side_effect = subprocess.TimeoutExpired('private', 1)
+        with patch.object(scanners.os, 'name', 'nt'), \
+             patch.object(scanners.subprocess, 'Popen', return_value=process), \
+             patch.object(scanners.subprocess, 'run') as cleanup:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                scanners._run_bounded(['scanner'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1)
+        self.assertEqual(cleanup.call_args.args[0][-4:], ['/PID', '12345', '/T', '/F'])
+        self.assertEqual(cleanup.call_args.kwargs['timeout'], 5)
+        process.kill.assert_called_once()
+        self.assertEqual([call.kwargs['timeout'] for call in process.communicate.call_args_list], [1, 5])
 
 
 class CliTests(RepositoryTest):

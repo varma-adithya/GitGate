@@ -1,0 +1,3 @@
+# Synthetic, nonfunctional PEM text in the original redaction regression test.
+# Keep this exception limited to its exact commit, file, rule and line.
+b2f19121479d2b8f2ea0d73f5f7de01e55d97eac:tests/test_all_context.py:private-key:109

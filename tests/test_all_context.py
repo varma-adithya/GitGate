@@ -106,9 +106,14 @@ class AllContextTests(unittest.TestCase):
         self.assert_hidden(finding, 'private-neighbor-value', 'private-target-value')
 
     def test_multiline_pem_secret_is_fully_redacted(self):
-        self.write('private.pem', '-----BEGIN PRIVATE KEY-----\n'
+        # Build the synthetic PEM at runtime so source scanners do not mistake
+        # this redaction fixture for a credential committed to the repository.
+        label = 'PRIVATE' + ' KEY'
+        header = f'-----BEGIN {label}-----'
+        footer = f'-----END {label}-----'
+        self.write('private.pem', f'{header}\n'
                    'private-first-key-line\nprivate-second-key-line\n'
-                   '-----END PRIVATE KEY-----\n')
+                   f'{footer}\n')
         finding = self.enrich('gitleaks', 'private.pem', 1, end_line=4, commit=self.revision)
         self.assertTrue(finding.context)
         self.assert_hidden(finding, 'BEGIN PRIVATE KEY', 'private-first-key-line',

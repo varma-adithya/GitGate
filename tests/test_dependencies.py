@@ -162,6 +162,41 @@ class DependencyScannerTests(unittest.TestCase):
         _, coverage = self.scan({'SchemaVersion': 2, 'Results': []})
         self.assertEqual(coverage['status'], 'partial')
 
+    @unittest.skipIf(sys.version_info < (3, 11), 'TOML scope inspection requires tomllib')
+    def test_build_only_project_explains_scope_without_claiming_runtime_gap(self):
+        self.manifest('pyproject.toml', '[build-system]\nrequires = ["setuptools>=68"]\n'
+                      '[project]\nname = "example"\n')
+        _, coverage = self.scan({'SchemaVersion': 2, 'Results': []})
+        self.assertEqual(coverage['status'], 'partial')
+        self.assertEqual(coverage['packages_scanned'], 0)
+        self.assertIn('no runtime or optional dependencies declared', ' '.join(coverage['notes']))
+        self.assertIn('build-system requirements', ' '.join(coverage['warnings']))
+        self.assertNotIn('add a supported resolved lockfile', ' '.join(coverage['warnings']))
+
+    @unittest.skipIf(sys.version_info < (3, 11), 'TOML scope inspection requires tomllib')
+    def test_project_without_declared_packages_is_not_applicable(self):
+        self.manifest('pyproject.toml', '[project]\nname = "example"\ndependencies = []\n')
+        with patch.object(dependencies, 'check_version') as version:
+            _, coverage = dependencies.scan_dependencies(self.snapshot, self.root, self.policy, 'trivy')
+        version.assert_not_called()
+        self.assertEqual(coverage['status'], 'not-applicable')
+
+    def test_pyproject_dependency_gaps_are_retained(self):
+        declarations = ('dependencies = ["requests>=2"]', 'dynamic = ["dependencies"]',
+                        '[project.optional-dependencies]\ntest = ["pytest"]',
+                        '[dependency-groups]\ndev = ["pytest"]')
+        for declaration in declarations:
+            with self.subTest(declaration=declaration):
+                self.manifest('pyproject.toml', '[project]\nname = "example"\n' + declaration + '\n')
+                _, coverage = self.scan({'SchemaVersion': 2, 'Results': []})
+                self.assertEqual(coverage['status'], 'partial')
+                self.assertTrue(coverage['warnings'])
+
+    def test_malformed_pyproject_retains_coverage_gap(self):
+        self.manifest('pyproject.toml', '[project\n')
+        _, coverage = self.scan({'SchemaVersion': 2, 'Results': []})
+        self.assertEqual(coverage['status'], 'partial')
+
     def test_ranged_requirements_do_not_claim_complete_coverage(self):
         self.manifest(content='requests>=2.19.1\n')
         _, coverage = self.scan(self.report())

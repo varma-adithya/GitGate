@@ -15,6 +15,34 @@ GITLEAKS_VERSION = "8.30.1"
 SEMGREP_VERSION = "1.188.0"
 
 
+def _run_bounded(command: list[str], **kwargs) -> subprocess.CompletedProcess:
+    if os.name != "nt":
+        return subprocess.run(command, **kwargs)
+    timeout = kwargs.pop("timeout")
+    # Windows launcher executables can leave children holding the output pipes.
+    # Kill the exact process tree before draining pipes after a timeout.
+    process = subprocess.Popen(command, **kwargs)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            subprocess.run([str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"),
+                            "/PID", str(process.pid), "/T", "/F"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            process.kill()
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                # Windows communicate uses reader threads; closing their streams
+                # can itself block while a surviving child owns a pipe handle.
+                pass
+        raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
 def run(command: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess:
     executable = shutil.which(command[0])
     if executable is None:
@@ -27,7 +55,7 @@ def run(command: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProc
                     "SEMGREP_SETTINGS_FILE": str(Path(runtime) / "settings.yml"),
                     "SEMGREP_VERSION_CACHE_PATH": str(Path(runtime) / "version")})
         try:
-            return subprocess.run([executable, *command[1:]], cwd=cwd, env=env, stdout=subprocess.PIPE,
+            return _run_bounded([executable, *command[1:]], cwd=cwd, env=env, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             raise GateError("Scanner timed out") from exc
@@ -90,14 +118,25 @@ def scan_gitleaks(repo: Path, sha: str, snapshot: Path, temp: Path, policy: dict
 def scan_semgrep(snapshot: Path, temp: Path, policy: dict, executable: str) -> tuple[list[Finding], list[str]]:
     check_version(executable, "semgrep", SEMGREP_VERSION, temp)
     command = [executable, "scan", "--json", "--error", "--strict", "--metrics=off", "--disable-version-check",
-               "--no-git-ignore", "--disable-nosem", "--no-rewrite-rule-ids", "--max-target-bytes", str(policy["max_file_bytes"])]
+               "--no-git-ignore", "--disable-nosem", "--no-rewrite-rule-ids", "--project-root", str(snapshot),
+               "--max-target-bytes", str(policy["max_file_bytes"])]
     for config in policy["semgrep_configs"]:
         local = snapshot / config
         command.extend(["--config", str(local) if local.exists() else config])
     for exclude in policy["exclude"]:
         command.extend(["--exclude", exclude])
     command.append(".")
-    proc = run(command, snapshot, policy["timeout_seconds"])
+    try:
+        proc = run(command, snapshot, policy["timeout_seconds"])
+    except GateError as exc:
+        if not isinstance(exc.__cause__, subprocess.TimeoutExpired):
+            raise
+        remote = any(not (snapshot / config).exists() for config in policy["semgrep_configs"])
+        advice = ("Remote rules may be waiting on registry/network access; check connectivity or "
+                  "configure reviewed local rules in semgrep_configs" if remote else
+                  "Check local rule performance and target size before adjusting timeout_seconds")
+        raise GateError(f"Semgrep exceeded timeout_seconds ({policy['timeout_seconds']}s). {advice}; "
+                        "scan incomplete and push remains blocked") from exc
     if proc.returncode not in (0, 1):
         raise GateError("Scan failed; check Semgrep rules, network access, and syntax")
     try:
