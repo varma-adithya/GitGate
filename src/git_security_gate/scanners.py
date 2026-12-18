@@ -7,16 +7,17 @@ import re
 import shutil
 import subprocess
 import tempfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .core import Finding, GateError
 
 GITLEAKS_VERSION = "8.30.1"
 SEMGREP_VERSION = "1.188.0"
+_IS_WINDOWS = os.name == "nt"
 
 
 def _run_bounded(command: list[str], **kwargs) -> subprocess.CompletedProcess:
-    if os.name != "nt":
+    if not _IS_WINDOWS:
         return subprocess.run(command, **kwargs)
     timeout = kwargs.pop("timeout")
     # Windows launcher executables can leave children holding the output pipes.
@@ -26,7 +27,8 @@ def _run_bounded(command: list[str], **kwargs) -> subprocess.CompletedProcess:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         try:
-            subprocess.run([str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"),
+            taskkill = PureWindowsPath(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+            subprocess.run([str(taskkill),
                             "/PID", str(process.pid), "/T", "/F"], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=5)
         except (OSError, subprocess.TimeoutExpired):

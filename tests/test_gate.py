@@ -160,7 +160,7 @@ class ScannerTests(unittest.TestCase):
     def test_windows_timeout_kills_exact_child_tree_and_bounds_pipe_drain(self):
         process = MagicMock(pid=12345)
         process.communicate.side_effect = subprocess.TimeoutExpired('private', 1)
-        with patch.object(scanners.os, 'name', 'nt'), \
+        with patch.object(scanners, '_IS_WINDOWS', True), \
              patch.object(scanners.subprocess, 'Popen', return_value=process), \
              patch.object(scanners.subprocess, 'run') as cleanup:
             with self.assertRaises(subprocess.TimeoutExpired):
